@@ -81,7 +81,10 @@ The reconciler will be triggered by the following events:
 The logic of reconciliation is as follows:
 
 - It checks the node under the NodeTemplate and if there are diffs between the desired state and the actual state of the nodes, it will update the nodes accordingly.
-- If the number of nodes that is under the NodeTemplate is less than the desired number, it will try to allocate new nodes from the spare nodes. The steps of allocation are as follows:
-  - Delete the taint and label that indicates the node is spare.
-  - Add the label that indicates the node is under the NodeTemplate.
-  - Configure the node's annotations, labels, and taints according to the NodeTemplate's specification.
+- If the number of nodes that is under the NodeTemplate is less than the desired number, it will try to allocate new nodes from the spare nodes that match the selector.
+  - If there is a NodeTemplate with higher priority that is lack of nodes and its selector matches any of these spare nodes, the allocation is skipped until that NodeTemplate becomes sufficient.
+    A NodeTemplate with higher priority whose selector matches none of these spare nodes does not compete for them, so it does not block the allocation.
+  - The steps of allocation are as follows:
+    - Delete the taint and label that indicates the node is spare.
+    - Add the label that indicates the node is under the NodeTemplate.
+    - Configure the node's annotations, labels, and taints according to the NodeTemplate's specification.
