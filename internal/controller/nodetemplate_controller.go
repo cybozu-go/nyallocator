@@ -191,24 +191,7 @@ func (r *NodeTemplateReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	// if there are NodeTemplates that is lack of nodes with higher priority, skip ensuring of nodes.
-	nodeTemplates := nyallocatorv1.NodeTemplateList{}
-	err = r.Client.List(ctx, &nodeTemplates)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	for _, nt := range nodeTemplates.Items {
-		if nt.Spec.Priority > nodeTemplate.Spec.Priority && !isSufficient(&nt) {
-			log.Info("skip ensuring node, because there is a NodeTemplate with higher priority that is not sufficient",
-				"nodetemplate", nodeTemplate.Name,
-				"prior", nt.Name,
-			)
-			statusReason.HighPriorityNodeTemplateExists = true
-			return ctrl.Result{}, nil
-		}
-	}
-
-	// allocate new nodes
+	// list spare nodes that this NodeTemplate can allocate
 	allNodes := corev1.NodeList{}
 	spareNodes := map[string]corev1.Node{}
 	err = r.Client.List(ctx, &allNodes)
@@ -221,6 +204,36 @@ func (r *NodeTemplateReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			if selector.Matches(labels.Set(node.Labels)) {
 				spareNodes[node.Name] = node
 			}
+		}
+	}
+
+	// If a NodeTemplate with higher priority lacks nodes and competes for the same spare nodes, skip ensuring of nodes.
+	// NodeTemplates whose selectors match none of the candidates do not compete, so they are ignored.
+	nodeTemplates := nyallocatorv1.NodeTemplateList{}
+	err = r.Client.List(ctx, &nodeTemplates)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	for _, nt := range nodeTemplates.Items {
+		if nt.Spec.Priority <= nodeTemplate.Spec.Priority || isSufficient(&nt) {
+			continue
+		}
+		priorSelector, err := metav1.LabelSelectorAsSelector(nt.Spec.Selector)
+		if err != nil {
+			// A NodeTemplate with an invalid selector can not allocate any nodes.
+			log.Error(err, "ignoring a NodeTemplate with higher priority because its selector is invalid",
+				"nodetemplate", nodeTemplate.Name,
+				"prior", nt.Name,
+			)
+			continue
+		}
+		if matchesAny(priorSelector, spareNodes) {
+			log.Info("skip ensuring node, because there is a NodeTemplate with higher priority that is not sufficient and competes for the same spare nodes",
+				"nodetemplate", nodeTemplate.Name,
+				"prior", nt.Name,
+			)
+			statusReason.HighPriorityNodeTemplateExists = true
+			return ctrl.Result{}, nil
 		}
 	}
 
@@ -304,6 +317,15 @@ L:
 	}
 }
 
+func matchesAny(selector labels.Selector, nodes map[string]corev1.Node) bool {
+	for _, node := range nodes {
+		if selector.Matches(labels.Set(node.Labels)) {
+			return true
+		}
+	}
+	return false
+}
+
 func selectNodes(spareNodes map[string]corev1.Node, zoneCount map[string]int) corev1.Node {
 	maxCountPerZone := math.MaxInt
 	maxScore := -1
@@ -351,7 +373,7 @@ func (r *NodeTemplateReconciler) updateStatus(ctx context.Context, nodeTemplate 
 		conditionSufficient.Status = metav1.ConditionFalse
 		if reason.HighPriorityNodeTemplateExists {
 			conditionSufficient.Reason = "HighPriorityNodeTemplateExists"
-			conditionSufficient.Message = "There is a NodeTemplate with higher priority that is not sufficient"
+			conditionSufficient.Message = "There is a NodeTemplate with higher priority that is not sufficient and competes for the same spare nodes"
 		} else if reason.NoSpareNodesFound {
 			conditionSufficient.Reason = "NoSpareNodesFound"
 			conditionSufficient.Message = "No spare nodes found"

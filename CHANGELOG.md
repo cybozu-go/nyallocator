@@ -5,6 +5,10 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Apply priority only among NodeTemplates competing for the same spare nodes in [#28](https://github.com/cybozu-go/nyallocator/pull/28)
+
 ## [1.3.0] 2026-11-12
 
 ### Changed

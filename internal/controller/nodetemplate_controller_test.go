@@ -270,20 +270,17 @@ var _ = Describe("NodeTemplate Controller", func() {
 			checkNodeTemplateStatus("test2", false)
 
 			By("checking the insufficient reason")
-			// test1 may be reconciled before the cache observes test2.
-			// In that case, the reason is NoSpareNodesFound, so wait until the reason is changed.
+			// There are no spare nodes to compete for, so the priority does not matter yet.
 			nt := &nyallocatorv1.NodeTemplate{}
-			Eventually(func(g Gomega) {
-				err := k8sClient.Get(ctx, client.ObjectKey{Name: "test1"}, nt)
-				g.Expect(err).NotTo(HaveOccurred())
-				for _, condition := range nt.Status.Conditions {
-					if condition.Type == "Sufficient" {
-						g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
-						g.Expect(condition.Reason).To(Equal("HighPriorityNodeTemplateExists"))
-						break
-					}
+			err = k8sClient.Get(ctx, client.ObjectKey{Name: "test1"}, nt)
+			Expect(err).NotTo(HaveOccurred())
+			for _, condition := range nt.Status.Conditions {
+				if condition.Type == "Sufficient" {
+					Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+					Expect(condition.Reason).To(Equal("NoSpareNodesFound"))
+					break
 				}
-			}).WithTimeout(10 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
+			}
 
 			By("checking the insufficient reason")
 			nt = &nyallocatorv1.NodeTemplate{}
@@ -752,7 +749,8 @@ var _ = Describe("NodeTemplate Controller", func() {
 					Name: "test-high-priority",
 				},
 				Spec: nyallocatorv1.NodeTemplateSpec{
-					DryRun:   false,
+					// Dry run keeps this NodeTemplate insufficient, so it keeps competing for the spare node.
+					DryRun:   true,
 					Priority: 10,
 					Nodes:    1,
 					Selector: &metav1.LabelSelector{
@@ -774,6 +772,11 @@ var _ = Describe("NodeTemplate Controller", func() {
 
 			By("checking NodeTemplate status")
 			checkNodeTemplateStatus("test-high-priority", false)
+
+			By("creating a spare Node that both NodeTemplates can allocate")
+			spareNode := newNode("node4").withLabel(map[string]string{"node-role.kubernetes.io/worker": "true"}).withSpareTaint().build()
+			err = k8sClient.Create(ctx, &spareNode)
+			Expect(err).NotTo(HaveOccurred())
 
 			By("checking the insufficient reason of the original NodeTemplate is changed")
 			Eventually(func(g Gomega) {
@@ -802,13 +805,86 @@ var _ = Describe("NodeTemplate Controller", func() {
 
 			By("checking Node status after update")
 			allNodes = &corev1.NodeList{}
-			err = k8sClient.List(ctx, allNodes)
+			err = k8sClient.List(ctx, allNodes, client.MatchingLabels{"nyallocator.cybozu.io/node-template": "test"})
 			Expect(err).NotTo(HaveOccurred())
+			Expect(allNodes.Items).To(HaveLen(3))
 			for _, node := range allNodes.Items {
 				Expect(node.Labels).To(HaveKeyWithValue("test-label", "foo"))
 				Expect(node.Labels).To(HaveKeyWithValue("new-label", "bar"))
 				Expect(node.Labels).To(HaveKeyWithValue("new-label2", "baz"))
 			}
+
+			By("checking the spare Node is not allocated")
+			node4 := &corev1.Node{}
+			err = k8sClient.Get(ctx, client.ObjectKey{Name: "node4"}, node4)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(node4.Labels).NotTo(HaveKey("nyallocator.cybozu.io/node-template"))
+		})
+
+		It("should not be blocked by a higher priority NodeTemplate that does not compete for the same spare nodes", func() {
+			By("creating high priority NodeTemplate that no nodes match")
+			highPriorityNodeTemplate := &nyallocatorv1.NodeTemplate{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-high-priority",
+				},
+				Spec: nyallocatorv1.NodeTemplateSpec{
+					Priority: 100,
+					Nodes:    1,
+					Selector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{
+							"node-role.kubernetes.io/worker": "true",
+							"machine-type":                   "b",
+						},
+					},
+				},
+			}
+			err := k8sClient.Create(ctx, highPriorityNodeTemplate)
+			Expect(err).NotTo(HaveOccurred())
+			checkNodeTemplateStatus("test-high-priority", false)
+
+			By("creating low priority NodeTemplate")
+			nodeTemplate := &nyallocatorv1.NodeTemplate{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test",
+				},
+				Spec: nyallocatorv1.NodeTemplateSpec{
+					Priority: 1,
+					Nodes:    2,
+					Selector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{
+							"node-role.kubernetes.io/worker": "true",
+							"machine-type":                   "a",
+						},
+					},
+				},
+			}
+			err = k8sClient.Create(ctx, nodeTemplate)
+			Expect(err).NotTo(HaveOccurred())
+			checkNodeTemplateStatus("test", false)
+
+			By("creating Nodes that only the low priority NodeTemplate can allocate")
+			nodes := []corev1.Node{
+				newNode("node1").withLabel(map[string]string{"node-role.kubernetes.io/worker": "true", "machine-type": "a"}).withSpareTaint().build(),
+				newNode("node2").withLabel(map[string]string{"node-role.kubernetes.io/worker": "true", "machine-type": "a"}).withSpareTaint().build(),
+			}
+			for _, node := range nodes {
+				err := k8sClient.Create(ctx, &node)
+				Expect(err).NotTo(HaveOccurred())
+			}
+
+			By("checking the low priority NodeTemplate becomes sufficient")
+			checkNodeTemplateStatus("test", true)
+			var allocated corev1.NodeList
+			err = k8sClient.List(ctx, &allocated, client.MatchingLabels{"nyallocator.cybozu.io/node-template": "test"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(allocated.Items).To(HaveLen(2))
+
+			By("checking the high priority NodeTemplate is still insufficient")
+			nt := &nyallocatorv1.NodeTemplate{}
+			err = k8sClient.Get(ctx, client.ObjectKey{Name: "test-high-priority"}, nt)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(isSufficient(nt)).To(BeFalse())
+			Expect(nt.Status.CurrentNodes).To(Equal(0))
 		})
 
 		It("should sync configurations of nodes when node is updated", func() {

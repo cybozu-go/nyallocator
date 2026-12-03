@@ -13,7 +13,7 @@ status   | NoteTemplateStatus | no       | Current status of the node template.
  field   |         type         | required |                                           description
 -------- | -------------------- | -------- | -----------------------------------------------------------------------------------------------
 dryRun   | boolean              | no       | If true, the operator will not apply the changes to the nodes. Default is false.
-priority | integer              | no       | Priority of the node template. Higher priority templates will be processed first. Default is 1.
+priority | integer              | no       | Priority of the node template. When multiple templates compete for the same spare nodes, higher priority templates will be processed first. Default is 1.
 selector | metav1.LabelSelector | yes      | Label selector to match nodes.
 nodes    | integer              | yes      | Number of nodes to allocate. It must be greater than or equal to 1.
 template | NodeConfiguration    | yes      | Specification of the node template to apply to the nodes.
